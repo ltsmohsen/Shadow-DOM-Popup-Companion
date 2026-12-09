@@ -21,7 +21,7 @@ Only after the official extension is active and signed in will adding this exten
 
 1. Clone or download this repository:
    ```bash
-   git clone <repository-url>
+   git clone https://github.com/ltsmohsen/Shadow-DOM-Popup-Companion
    ```
 2. Open `chrome://extensions` (or `brave://extensions` in Brave).
 3. Enable **Developer mode** in the top-right corner.
