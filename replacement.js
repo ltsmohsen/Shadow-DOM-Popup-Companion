@@ -40,6 +40,60 @@
   }
 
   /**
+   * Trims unchanged common prefix/suffix words from a matched replacement so rich-text
+   * editors (ProseMirror, Quill, etc.) only mutate the changed span.
+   * Keeps the wider span if trimming would leave an empty insertion or deletion,
+   * preserving compatibility with synthetic-paste handlers.
+   */
+  function narrowReplacement(pos, oldValue, newText) {
+    let prefixLen = 0;
+    const minLen = Math.min(oldValue.length, newText.length);
+    while (prefixLen < minLen && oldValue[prefixLen] === newText[prefixLen]) {
+      prefixLen++;
+    }
+
+    let suffixLen = 0;
+    while (
+      suffixLen < minLen - prefixLen &&
+      oldValue[oldValue.length - 1 - suffixLen] ===
+        newText[newText.length - 1 - suffixLen]
+    ) {
+      suffixLen++;
+    }
+
+    // Back off to word boundaries so we don't split inside a word (e.g., "alter" -> "alters")
+    while (
+      prefixLen > 0 &&
+      /\w/.test(oldValue[prefixLen - 1]) &&
+      (/\w/.test(oldValue[prefixLen] || "") ||
+        /\w/.test(newText[prefixLen] || ""))
+    ) {
+      prefixLen--;
+    }
+    while (
+      suffixLen > 0 &&
+      /\w/.test(oldValue[oldValue.length - suffixLen]) &&
+      (/\w/.test(oldValue[oldValue.length - 1 - suffixLen] || "") ||
+        /\w/.test(newText[newText.length - 1 - suffixLen] || ""))
+    ) {
+      suffixLen--;
+    }
+
+    const nextOld = oldValue.slice(prefixLen, oldValue.length - suffixLen);
+    const nextNew = newText.slice(prefixLen, newText.length - suffixLen);
+
+    if (!nextOld || !nextNew) {
+      return { pos, oldValue, value: newText };
+    }
+
+    return {
+      pos: { start: pos.start + prefixLen, end: pos.end - suffixLen },
+      oldValue: nextOld,
+      value: nextNew,
+    };
+  }
+
+  /**
    * Builds { pos: { start, end }, value, oldValue, matchType } against target's plaintext.
    * Priority: exact indexOf -> case-insensitive -> flexible whitespace/NBSP regex.
    */
@@ -50,6 +104,13 @@
     const plain = view.text;
     const anchor = getCaretOffset(target);
 
+    // Helper inside buildReplacement():
+    const finalize = (chosen, matchType) => {
+      const matchedOld = plain.slice(chosen.start, chosen.end);
+      const narrowed = narrowReplacement(chosen, matchedOld, newText);
+      return { ...narrowed, matchType };
+    };
+
     // 1. Exact match(es)
     const exactMatches = [];
     let idx = plain.indexOf(oldText);
@@ -59,12 +120,8 @@
     }
     if (exactMatches.length > 0) {
       const chosen = pickClosestMatch(exactMatches, anchor);
-      return {
-        pos: chosen,
-        value: newText,
-        oldValue: plain.slice(chosen.start, chosen.end),
-        matchType: "exact",
-      };
+
+      return finalize(chosen, "exact");
     }
 
     // 2. Case-insensitive fallback
@@ -78,12 +135,7 @@
     }
     if (ciMatches.length > 0) {
       const chosen = pickClosestMatch(ciMatches, anchor);
-      return {
-        pos: chosen,
-        value: newText,
-        oldValue: plain.slice(chosen.start, chosen.end),
-        matchType: "case-insensitive",
-      };
+      return finalize(chosen, "case-insensitive");
     }
 
     // 3. Fuzzy whitespace fallback (handles \u00a0 NBSPs & collapsed spaces in contenteditable)
@@ -104,12 +156,7 @@
 
     if (fuzzyMatches.length > 0) {
       const chosen = pickClosestMatch(fuzzyMatches, anchor);
-      return {
-        pos: chosen,
-        value: newText,
-        oldValue: plain.slice(chosen.start, chosen.end),
-        matchType: "fuzzy",
-      };
+      return finalize(chosen, "fuzzy");
     }
 
     return null;

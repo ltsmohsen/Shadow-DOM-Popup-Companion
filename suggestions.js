@@ -324,6 +324,34 @@
     return null;
   }
 
+  /**
+   * Strips Grammarly's leading/trailing truncation ellipses ("..." or "…")
+   * when both oldText and newText share them, while preserving real edits to ellipses.
+   */
+  function stripSharedEllipses(oldText, newText) {
+    let nextOld = oldText;
+    let nextNew = newText;
+
+    const leadOld = nextOld.match(/^(?:\.{3}|\u2026)\s*/);
+    const leadNew = nextNew.match(/^(?:\.{3}|\u2026)\s*/);
+    if (leadOld && leadNew) {
+      nextOld = nextOld.slice(leadOld[0].length);
+      nextNew = nextNew.slice(leadNew[0].length);
+    }
+
+    const trailOld = nextOld.match(/\s*(?:\.{3}|\u2026)$/);
+    const trailNew = nextNew.match(/\s*(?:\.{3}|\u2026)$/);
+    if (trailOld && trailNew) {
+      nextOld = nextOld.slice(0, nextOld.length - trailOld[0].length);
+      nextNew = nextNew.slice(0, nextNew.length - trailNew[0].length);
+    }
+
+    return {
+      oldText: nextOld.trim(),
+      newText: nextNew.trim(),
+    };
+  }
+
   function parseSuggestionFromCard(rawItems, hostEl, options = {}) {
     const skipHeader = options.skipHeader !== false;
     const headerEl = skipHeader ? rawItems[0]?.el || null : null;
@@ -353,9 +381,19 @@
         const filteredNew = nonStrikeItems.filter(
           (i) => !PROMO_TEXT_PATTERN.test(i.rawText),
         );
-        oldText = joinTextNodesVisually(
-          strikeItems.map((i) => ({ node: i.node, text: i.rawText })),
-        );
+        ({ oldText, newText } = stripSharedEllipses(oldText, newText));
+
+        if (oldText && oldText !== newText) {
+          return {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            mode: "diff",
+            header,
+            oldText,
+            newText,
+            hostEl,
+            createdAt: Date.now(),
+          };
+        }
         newText = joinTextNodesVisually(
           filteredNew.map((i) => ({ node: i.node, text: i.rawText })),
         );
