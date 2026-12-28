@@ -11,8 +11,16 @@
   const PROMO_TEXT_PATTERN =
     /(unlock for|try for free|upgrade to view|upgrade to pro|pro trial|pro users|get pro|free samples|favorite writing tool|avoid miscommunication|learn more|see more in grammarly|add to dictionary|dismiss|ignore)/i;
 
+  const LOG_PREFIX = "[Suggestions v3.2]";
+  const INVISIBLE_CHARS_REGEX = /[\u200B-\u200F\u2060\uFEFF]/g;
+
   const activeSuggestions = new Map();
   const boundHosts = new WeakSet();
+  const applyingHosts = new WeakSet();
+
+  function stripInvisibleChars(str) {
+    return str ? str.replace(INVISIBLE_CHARS_REGEX, "") : "";
+  }
 
   function hasStrikethrough(startEl) {
     let el = startEl;
@@ -232,11 +240,20 @@
         oldEntries.push(t);
         newEntries.push(t);
       } else if (t.role === "ws") {
-        const prev = tokens
-          .slice(0, i)
-          .reverse()
-          .find((x) => x.role !== "ws");
-        const next = tokens.slice(i + 1).find((x) => x.role !== "ws");
+        let prev = null;
+        for (let j = i - 1; j >= 0; j--) {
+          if (tokens[j].role !== "ws") {
+            prev = tokens[j];
+            break;
+          }
+        }
+        let next = null;
+        for (let j = i + 1; j < tokens.length; j++) {
+          if (tokens[j].role !== "ws") {
+            next = tokens[j];
+            break;
+          }
+        }
         if (!prev || !next) continue;
 
         if (
@@ -286,18 +303,24 @@
       const hasContext = items.some((i) => !isBoldItem(i));
       if (!hasContext) continue;
 
-      const rawPrefix = items
-        .slice(0, firstBoldIdx)
-        .map((i) => i.rawText)
-        .join("");
-      const newText = items
-        .slice(firstBoldIdx, lastBoldIdx + 1)
-        .map((i) => i.rawText)
-        .join("");
-      const rawSuffix = items
-        .slice(lastBoldIdx + 1)
-        .map((i) => i.rawText)
-        .join("");
+      const rawPrefix = stripInvisibleChars(
+        items
+          .slice(0, firstBoldIdx)
+          .map((i) => i.rawText)
+          .join(""),
+      );
+      const newText = stripInvisibleChars(
+        items
+          .slice(firstBoldIdx, lastBoldIdx + 1)
+          .map((i) => i.rawText)
+          .join(""),
+      );
+      const rawSuffix = stripInvisibleChars(
+        items
+          .slice(lastBoldIdx + 1)
+          .map((i) => i.rawText)
+          .join(""),
+      );
 
       const hasLeadingEllipsis = /^\s*(?:\.\.\.|…)/.test(rawPrefix);
       const hasTrailingEllipsis = /(?:\.\.\.|…)\s*$/.test(rawSuffix);
@@ -329,8 +352,8 @@
    * when both oldText and newText share them, while preserving real edits to ellipses.
    */
   function stripSharedEllipses(oldText, newText) {
-    let nextOld = oldText;
-    let nextNew = newText;
+    let nextOld = stripInvisibleChars(oldText);
+    let nextNew = stripInvisibleChars(newText);
 
     const leadOld = nextOld.match(/^(?:\.{3}|\u2026)\s*/);
     const leadNew = nextNew.match(/^(?:\.{3}|\u2026)\s*/);
@@ -381,23 +404,15 @@
         const filteredNew = nonStrikeItems.filter(
           (i) => !PROMO_TEXT_PATTERN.test(i.rawText),
         );
-        ({ oldText, newText } = stripSharedEllipses(oldText, newText));
-
-        if (oldText && oldText !== newText) {
-          return {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            mode: "diff",
-            header,
-            oldText,
-            newText,
-            hostEl,
-            createdAt: Date.now(),
-          };
-        }
+        oldText = joinTextNodesVisually(
+          strikeItems.map((i) => ({ node: i.node, text: i.rawText })),
+        );
         newText = joinTextNodesVisually(
           filteredNew.map((i) => ({ node: i.node, text: i.rawText })),
         );
       }
+
+      ({ oldText, newText } = stripSharedEllipses(oldText, newText));
 
       if (oldText && oldText !== newText) {
         return {
@@ -454,8 +469,13 @@
 
   async function applySuggestion(suggestion, targetOverride = null) {
     if (!suggestion) {
-      console.warn("[Suggestions v3.1] No suggestion provided.");
+      console.warn(`${LOG_PREFIX} No suggestion provided.`);
       return { ok: false, reason: "missingSuggestion" };
+    }
+
+    const hostEl = suggestion.hostEl;
+    if (hostEl && applyingHosts.has(hostEl)) {
+      return { ok: false, reason: "alreadyApplying" };
     }
 
     let target = targetOverride || getActiveEditable();
@@ -473,24 +493,29 @@
     }
 
     if (!target) {
-      console.warn("[Suggestions v3.1] Failed (noEditableTarget)", suggestion);
+      console.warn(`${LOG_PREFIX} Failed (noEditableTarget)`, suggestion);
       return { ok: false, reason: "noEditableTarget" };
     }
 
     if (!replacement) {
-      console.warn("[Suggestions v3.1] Failed (textNotFound)", {
+      console.warn(`${LOG_PREFIX} Failed (textNotFound)`, {
         suggestion,
         target,
       });
       return { ok: false, reason: "textNotFound" };
     }
 
-    const result = await executeReplacement(target, replacement);
-    if (result.ok) {
-      activeSuggestions.delete(suggestion.hostEl);
-      console.log("[Suggestions v3.1] Replacement applied:", result.context);
+    if (hostEl) applyingHosts.add(hostEl);
+    try {
+      const result = await executeReplacement(target, replacement);
+      if (result.ok) {
+        activeSuggestions.delete(hostEl);
+        console.log(`${LOG_PREFIX} Replacement applied:`, result.context);
+      }
+      return result;
+    } finally {
+      if (hostEl) applyingHosts.delete(hostEl);
     }
-    return result;
   }
 
   async function applyAll(targetOverride = null) {
@@ -538,14 +563,14 @@
 
     const suggestion = parseSuggestionFromCard(rawItems, hostEl, options);
     if (!suggestion) {
-      console.warn("[Suggestions v3.1] Could not parse card:", rawItems);
+      console.warn(`${LOG_PREFIX} Could not parse card:`, rawItems);
       return null;
     }
 
     activeSuggestions.set(hostEl, suggestion);
     attachClickInterceptor(hostEl);
 
-    console.log("[Suggestions v3.1] Registered suggestion:", {
+    console.log(`${LOG_PREFIX} Registered suggestion:`, {
       mode: suggestion.mode,
       header: suggestion.header,
       ...(suggestion.mode === "context"

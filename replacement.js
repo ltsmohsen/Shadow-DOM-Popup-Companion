@@ -94,79 +94,11 @@
   }
 
   /**
-   * Builds { pos: { start, end }, value, oldValue, matchType } against target's plaintext.
-   * Priority: exact indexOf -> case-insensitive -> flexible whitespace/NBSP regex.
+   * Finds all occurrences of `needle` in `plain` (exact -> case-insensitive -> flexible regex).
+   * When `preserveEdgeWhitespace` is true, leading/trailing spaces stay anchored.
    */
-  function buildReplacement(target, oldText, newText) {
-    const view = getPlaintextView(target);
-    if (!view || !oldText) return null;
-
-    const plain = view.text;
-    const anchor = getCaretOffset(target);
-
-    // Helper inside buildReplacement():
-    const finalize = (chosen, matchType) => {
-      const matchedOld = plain.slice(chosen.start, chosen.end);
-      const narrowed = narrowReplacement(chosen, matchedOld, newText);
-      return { ...narrowed, matchType };
-    };
-
-    // 1. Exact match(es)
-    const exactMatches = [];
-    let idx = plain.indexOf(oldText);
-    while (idx !== -1) {
-      exactMatches.push({ start: idx, end: idx + oldText.length });
-      idx = plain.indexOf(oldText, idx + 1);
-    }
-    if (exactMatches.length > 0) {
-      const chosen = pickClosestMatch(exactMatches, anchor);
-
-      return finalize(chosen, "exact");
-    }
-
-    // 2. Case-insensitive fallback
-    const lowerPlain = plain.toLowerCase();
-    const lowerOld = oldText.toLowerCase();
-    const ciMatches = [];
-    idx = lowerPlain.indexOf(lowerOld);
-    while (idx !== -1) {
-      ciMatches.push({ start: idx, end: idx + oldText.length });
-      idx = lowerPlain.indexOf(lowerOld, idx + 1);
-    }
-    if (ciMatches.length > 0) {
-      const chosen = pickClosestMatch(ciMatches, anchor);
-      return finalize(chosen, "case-insensitive");
-    }
-
-    // 3. Fuzzy whitespace fallback (handles \u00a0 NBSPs & collapsed spaces in contenteditable)
-    // 3. Fuzzy whitespace / quote / punctuation fallback
-    const trimmed = oldText.trim();
-    if (!trimmed) return null;
-    const regex = new RegExp(buildFlexiblePattern(trimmed), "gi");
-
-    const fuzzyMatches = [];
-    let match;
-    while ((match = regex.exec(plain)) !== null) {
-      fuzzyMatches.push({
-        start: match.index,
-        end: match.index + match[0].length,
-      });
-      if (match[0].length === 0) break;
-    }
-
-    if (fuzzyMatches.length > 0) {
-      const chosen = pickClosestMatch(fuzzyMatches, anchor);
-      return finalize(chosen, "fuzzy");
-    }
-
-    return null;
-  }
-  /**
-   * Finds all occurrences of `needle` in `plain` (exact -> case-insensitive -> whitespace/NBSP).
-   * Preserves leading/trailing boundary whitespace so prefix/suffix anchors stay exact.
-   */
-  function findMatchesInPlaintext(plain, needle) {
-    if (!needle) return [];
+  function findMatchesWithType(plain, needle, preserveEdgeWhitespace = false) {
+    if (!needle) return { matches: [], matchType: null };
 
     // 1. Exact
     const exact = [];
@@ -175,7 +107,7 @@
       exact.push({ start: idx, end: idx + needle.length });
       idx = plain.indexOf(needle, idx + 1);
     }
-    if (exact.length > 0) return exact;
+    if (exact.length > 0) return { matches: exact, matchType: "exact" };
 
     // 2. Case-insensitive
     const lowerPlain = plain.toLowerCase();
@@ -183,16 +115,18 @@
     const ci = [];
     idx = lowerPlain.indexOf(lowerNeedle);
     while (idx !== -1) {
-      ci.push({ start: idx, end: idx + needle.length });
+      ci.push({ start: idx, end: idx + lowerNeedle.length });
       idx = lowerPlain.indexOf(lowerNeedle, idx + 1);
     }
-    if (ci.length > 0) return ci;
+    if (ci.length > 0) return { matches: ci, matchType: "case-insensitive" };
 
-    // 3. Whitespace/NBSP-tolerant regex preserving edge spaces
+    // 3. Whitespace / NBSP / quote / punctuation-tolerant regex
     const trimmed = needle.trim();
-    if (!trimmed) return [];
-    const leadingWs = /^\s/.test(needle) ? "[\\s\\u00a0]+" : "";
-    const trailingWs = /\s$/.test(needle) ? "[\\s\\u00a0]+" : "";
+    if (!trimmed) return { matches: [], matchType: null };
+    const leadingWs =
+      preserveEdgeWhitespace && /^\s/.test(needle) ? "[\\s\\u00a0]+" : "";
+    const trailingWs =
+      preserveEdgeWhitespace && /\s$/.test(needle) ? "[\\s\\u00a0]+" : "";
     const regex = new RegExp(
       `${leadingWs}${buildFlexiblePattern(trimmed)}${trailingWs}`,
       "gi",
@@ -204,7 +138,30 @@
       fuzzy.push({ start: m.index, end: m.index + m[0].length });
       if (m[0].length === 0) break;
     }
-    return fuzzy;
+    return { matches: fuzzy, matchType: fuzzy.length > 0 ? "fuzzy" : null };
+  }
+
+  function findMatchesInPlaintext(plain, needle) {
+    return findMatchesWithType(plain, needle, true).matches;
+  }
+
+  /**
+   * Builds { pos: { start, end }, value, oldValue, matchType } against target's plaintext.
+   * Priority: exact indexOf -> case-insensitive -> flexible whitespace/NBSP regex.
+   */
+  function buildReplacement(target, oldText, newText) {
+    const view = getPlaintextView(target);
+    if (!view || !oldText) return null;
+
+    const plain = view.text;
+    const anchor = getCaretOffset(target);
+    const { matches, matchType } = findMatchesWithType(plain, oldText, false);
+    if (matches.length === 0) return null;
+
+    const chosen = pickClosestMatch(matches, anchor);
+    const matchedOld = plain.slice(chosen.start, chosen.end);
+    const narrowed = narrowReplacement(chosen, matchedOld, newText);
+    return { ...narrowed, matchType };
   }
 
   /**
@@ -322,10 +279,9 @@
     const oldValue = plain.slice(chosen.start, chosen.end);
     if (oldValue === newText) return null;
 
+    const narrowed = narrowReplacement(chosen, oldValue, newText);
     return {
-      pos: chosen,
-      value: newText,
-      oldValue,
+      ...narrowed,
       matchType: "context",
     };
   }
@@ -448,38 +404,41 @@
   }
 
   /**
-   * Strategy for <textarea>: direct mutation via native prototype setter (React-safe) + InputEvent.
+   * Strategy for <textarea> / <input>: direct mutation via native prototype setter (React-safe) + InputEvent.
    */
   function replaceInTextarea(target, pos, newText) {
-    const setter =
-      target.tagName === "TEXTAREA"
-        ? nativeTextareaValueSetter
-        : nativeInputValueSetter;
-    if (setter) {
-      setter.call(target, nextText);
-    } else {
-      target.value = nextText;
-    }
-
     const prevText = target.value;
     const expectedLen =
       prevText.length - (pos.end - pos.start) + newText.length;
     const nextText =
       prevText.slice(0, pos.start) + newText + prevText.slice(pos.end);
 
-    target.focus({ preventScroll: true });
-    target.selectionStart = pos.start;
-    target.selectionEnd = pos.end;
+    const setter =
+      target.tagName === "TEXTAREA"
+        ? nativeTextareaValueSetter
+        : nativeInputValueSetter;
 
-    if (nativeTextareaValueSetter) {
-      nativeTextareaValueSetter.call(target, nextText);
+    target.focus({ preventScroll: true });
+    try {
+      target.selectionStart = pos.start;
+      target.selectionEnd = pos.end;
+    } catch {
+      // Input types like email/url may disallow setting selection range
+    }
+
+    if (setter) {
+      setter.call(target, nextText);
     } else {
       target.value = nextText;
     }
 
     const nextCaret = pos.start + newText.length;
-    target.selectionStart = nextCaret;
-    target.selectionEnd = nextCaret;
+    try {
+      target.selectionStart = nextCaret;
+      target.selectionEnd = nextCaret;
+    } catch {
+      // Ignore on non-selectable input types
+    }
 
     target.dispatchEvent(
       new InputEvent("input", {
@@ -651,14 +610,14 @@
       const expectedFinalLength =
         view.text.length - (pos.end - pos.start) + newText.length;
 
-      // Path A: <textarea>
+      // Path A: <textarea> / <input>
       if (view.type === "textarea" || view.type === "input") {
         const res = replaceInTextarea(target, pos, newText);
         if (!res.ok) return fail(res.reason);
         return {
           ok: true,
           context: {
-            targetType: "textarea",
+            targetType: view.type,
             strategy: res.strategy,
             pos,
             oldValue,

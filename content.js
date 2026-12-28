@@ -37,12 +37,21 @@ function getShadowRoot(el) {
   return null;
 }
 
-function getTextDecorations(startEl) {
+function getCachedComputedStyle(el, styleCache) {
+  let cs = styleCache.get(el);
+  if (!cs) {
+    cs = window.getComputedStyle(el);
+    styleCache.set(el, cs);
+  }
+  return cs;
+}
+
+function getTextDecorations(startEl, styleCache) {
   const decorations = new Set();
   let el = startEl;
 
   while (el instanceof HTMLElement) {
-    const line = window.getComputedStyle(el).textDecorationLine;
+    const line = getCachedComputedStyle(el, styleCache).textDecorationLine;
     if (line && line !== "none") {
       for (const token of line.split(" ")) {
         decorations.add(token);
@@ -54,10 +63,10 @@ function getTextDecorations(startEl) {
   return decorations;
 }
 
-function getElementStyle(el) {
-  const cs = window.getComputedStyle(el);
+function getElementStyle(el, styleCache) {
+  const cs = getCachedComputedStyle(el, styleCache);
   const weight = parseInt(cs.fontWeight, 10) || 400;
-  const decorations = getTextDecorations(el);
+  const decorations = getTextDecorations(el, styleCache);
 
   return {
     color: cs.color,
@@ -83,7 +92,7 @@ function extractContent(shadowRoot) {
         return NodeFilter.FILTER_REJECT;
       }
       const parent = textNode.parentElement;
-      if (!parent || parent.closest("script, style, noscript", "svg")) {
+      if (!parent || parent.closest("script, style, noscript, svg")) {
         return NodeFilter.FILTER_REJECT;
       }
       return NodeFilter.FILTER_ACCEPT;
@@ -92,6 +101,7 @@ function extractContent(shadowRoot) {
 
   const items = [];
   const rawItems = [];
+  const styleCache = new Map();
   let lastMatchEl = null;
   let lastStyleKey = "";
 
@@ -105,7 +115,7 @@ function extractContent(shadowRoot) {
     const normalizedText = rawText.replace(/\s+/g, " ").trim();
     if (!normalizedText) continue;
 
-    const style = getElementStyle(immediateParent);
+    const style = getElementStyle(immediateParent, styleCache);
     const styleKey = JSON.stringify(style);
 
     // Raw path: never trims or injects spaces
@@ -145,18 +155,26 @@ function stripBlurFilter(value) {
 }
 
 function unblurShadowRoot(shadowRoot) {
+  const writes = [];
+
+  // Pass 1 (read-only): collect computed styles without interleaving writes
   for (const el of shadowRoot.querySelectorAll("*")) {
     if (!(el instanceof HTMLElement)) continue;
     const cs = window.getComputedStyle(el);
-
     const nextFilter = stripBlurFilter(cs.filter);
+    const nextBackdrop = stripBlurFilter(cs.backdropFilter);
+    if (nextFilter || nextBackdrop) {
+      writes.push({ el, nextFilter, nextBackdrop });
+    }
+  }
+
+  // Pass 2 (write-only): apply style overrides in a single batch
+  for (const { el, nextFilter, nextBackdrop } of writes) {
     if (nextFilter) {
       el.style.setProperty("filter", nextFilter, "important");
       el.style.setProperty("-webkit-filter", nextFilter, "important");
       el.style.setProperty("user-select", "text", "important");
     }
-
-    const nextBackdrop = stripBlurFilter(cs.backdropFilter);
     if (nextBackdrop) {
       el.style.setProperty("backdrop-filter", nextBackdrop, "important");
       el.style.setProperty(
@@ -166,6 +184,8 @@ function unblurShadowRoot(shadowRoot) {
       );
     }
   }
+
+  return writes.length > 0;
 }
 
 function observeShadowRoot(shadowRoot, hostEl) {
@@ -196,7 +216,10 @@ function observeShadowRoot(shadowRoot, hostEl) {
   };
 
   const shadowObserver = new MutationObserver((mutations) => {
-    unblurShadowRoot(shadowRoot);
+    if (unblurShadowRoot(shadowRoot)) {
+      // Drain our own style attribute mutations so they don't re-trigger the observer
+      shadowObserver.takeRecords();
+    }
     scheduleExtraction();
 
     for (const mutation of mutations) {
@@ -215,28 +238,38 @@ function observeShadowRoot(shadowRoot, hostEl) {
     attributes: true,
     attributeFilter: ["class", "style"],
   });
-  unblurShadowRoot(shadowRoot);
+  if (unblurShadowRoot(shadowRoot)) {
+    shadowObserver.takeRecords();
+  }
   runExtraction();
   scanForShadowHosts(shadowRoot);
 }
 
-function scanForShadowHosts(rootNode) {
+function scanForShadowHosts(rootNode, allowDeferredRetry = false) {
+  const selector = TARGET_HOST_SELECTOR || "*";
   const candidates = [];
 
   if (rootNode instanceof HTMLElement) {
-    candidates.push(rootNode, ...rootNode.querySelectorAll("*"));
+    if (rootNode.matches(selector)) {
+      candidates.push(rootNode);
+    }
+    candidates.push(...rootNode.querySelectorAll(selector));
   } else if (rootNode instanceof ShadowRoot) {
-    candidates.push(...rootNode.querySelectorAll("*"));
+    candidates.push(...rootNode.querySelectorAll(selector));
   }
 
   for (const el of candidates) {
-    if (TARGET_HOST_SELECTOR && !el.matches(TARGET_HOST_SELECTOR)) {
-      continue;
-    }
-
     const shadowRoot = getShadowRoot(el);
     if (shadowRoot) {
       observeShadowRoot(shadowRoot, el);
+    } else if (allowDeferredRetry) {
+      // attachShadow() may run asynchronously right after the host is inserted
+      setTimeout(() => {
+        const deferredRoot = getShadowRoot(el);
+        if (deferredRoot) {
+          observeShadowRoot(deferredRoot, el);
+        }
+      }, 100);
     }
   }
 }
@@ -245,9 +278,7 @@ const pageObserver = new MutationObserver((mutations) => {
   for (const mutation of mutations) {
     for (const node of mutation.addedNodes) {
       if (!(node instanceof HTMLElement)) continue;
-
-      scanForShadowHosts(node);
-      setTimeout(() => scanForShadowHosts(node), 100);
+      scanForShadowHosts(node, true);
     }
   }
 });

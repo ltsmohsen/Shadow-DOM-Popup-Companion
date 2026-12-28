@@ -91,12 +91,13 @@
     return rect.width > 0 && rect.height > 0;
   }
 
-  function collectEditables(root, results = []) {
+  function collectEditables(root, results = [], seen = new Set()) {
     const selectors =
-      'textarea, input, [contenteditable="true"], [contenteditable=""]';
+      'textarea, input, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
     for (const el of root.querySelectorAll(selectors)) {
       const resolved = resolveEditableRoot(el);
-      if (resolved && !results.includes(resolved) && isVisible(resolved)) {
+      if (resolved && !seen.has(resolved) && isVisible(resolved)) {
+        seen.add(resolved);
         results.push(resolved);
       }
     }
@@ -104,7 +105,7 @@
     for (const el of root.querySelectorAll("*")) {
       if (IGNORED_SHADOW_HOSTS.has(el.tagName)) continue;
       if (el.shadowRoot) {
-        collectEditables(el.shadowRoot, results);
+        collectEditables(el.shadowRoot, results, seen);
       }
     }
     return results;
@@ -271,7 +272,17 @@
         return entry.start + range.startOffset;
       }
     }
-    return null;
+
+    // Handle Element startContainer (common in contenteditable when caret is on a block boundary)
+    const caretRange = document.createRange();
+    caretRange.setStart(range.startContainer, range.startOffset);
+    caretRange.collapse(true);
+    for (const entry of view.nodes) {
+      if (caretRange.comparePoint(entry.node, 0) >= 0) {
+        return entry.start;
+      }
+    }
+    return view.text.length;
   }
 
   Engine.textObserver = {
